@@ -84,10 +84,22 @@ To understand context, each token looks back at all earlier tokens. This is **at
 
 **Q is for asking. K and V are for being asked.**
 
-```
-Attention = softmax( Q . K^T / sqrt(d) ) . V
-              weights                     values
-```
+### Attention formula
+
+\[
+\mathrm{Attention}(Q, K, V)
+=
+\underbrace{
+\operatorname{softmax}\left(
+\frac{QK^{\top}}{\sqrt d}
+\right)
+}_{\text{attention weights}}
+\underbrace{V}_{\text{values}}
+\]
+
+- **Attention weights:** determined by the similarity between \(Q\) and \(K\).
+- **Values:** weighted and combined to produce the attention output.
+- **Scaling:** dividing by \(\sqrt d\) prevents the scores from becoming excessively large.
 
 - Q and K decide **who to listen to** (they produce the weights).
 - V is **what they say** (the actual content).
@@ -133,11 +145,46 @@ When generating token 101, the model needs K and V of tokens 1 to 100. They neve
 
 **Question: does the weighted sum give a single vector?** Yes. Weights are single numbers (one per earlier token). Values are vectors. Multiplying vectors by weights and adding them gives **one vector** of the same length as each V.
 
-```
-weights: cat 0.7, sat 0.2, on 0.1
-V_cat = [1.0, 0.0, 2.0]   V_sat = [0.0, 3.0, 1.0]   V_on = [2.0, 1.0, 0.0]
-output = 0.7*V_cat + 0.2*V_sat + 0.1*V_on = [0.9, 0.7, 1.6]
-```
+The attention weights are:
+
+\[
+w_{\text{cat}}=0.7,\qquad
+w_{\text{sat}}=0.2,\qquad
+w_{\text{on}}=0.1
+\]
+
+The corresponding value vectors are:
+
+\[
+V_{\text{cat}}=
+\begin{bmatrix}1.0\\0.0\\2.0\end{bmatrix},\qquad
+V_{\text{sat}}=
+\begin{bmatrix}0.0\\3.0\\1.0\end{bmatrix},\qquad
+V_{\text{on}}=
+\begin{bmatrix}2.0\\1.0\\0.0\end{bmatrix}
+\]
+
+The weighted sum is:
+
+\[
+\begin{aligned}
+\mathrm{output}
+&=w_{\text{cat}}V_{\text{cat}}
++w_{\text{sat}}V_{\text{sat}}
++w_{\text{on}}V_{\text{on}}\\
+&=0.7\begin{bmatrix}1.0\\0.0\\2.0\end{bmatrix}
++0.2\begin{bmatrix}0.0\\3.0\\1.0\end{bmatrix}
++0.1\begin{bmatrix}2.0\\1.0\\0.0\end{bmatrix}\\
+&=
+\begin{bmatrix}0.7\\0.0\\1.4\end{bmatrix}
++
+\begin{bmatrix}0.0\\0.6\\0.2\end{bmatrix}
++
+\begin{bmatrix}0.2\\0.1\\0.0\end{bmatrix}\\
+&=
+\boxed{\begin{bmatrix}0.9\\0.7\\1.6\end{bmatrix}}
+\end{aligned}
+\]
 
 - This vector is the **new, context-aware representation** of the current token.
 - It happens once per token being processed: one vector per step in decode, one per prompt token in prefill.
@@ -189,11 +236,38 @@ bytes per token = 2 x layers x KV heads x head size x bytes per number
 
 **Mistral 7B on one A100-80GB, 4K context (from the article):**
 
-```
-available = 80 - 14.5 - 8 = 57.5 GB
-per user  = 131 KB x 4,096 = about 537 MB
-max users = 57.5 GB / 537 MB = about 107 users
-```
+**Available KV-cache memory:**
+
+\[
+\begin{aligned}
+M_{\text{available}}
+&=M_{\text{GPU}}-M_{\text{weights}}-M_{\text{overhead}}\\
+&=80.0\ \mathrm{GB}-14.5\ \mathrm{GB}-8.0\ \mathrm{GB}\\
+&=\boxed{57.5\ \mathrm{GB}}
+\end{aligned}
+\]
+
+**KV cache per user:**
+
+\[
+\begin{aligned}
+M_{\text{per user}}
+&=131\ \mathrm{KB/token}\times4096\ \mathrm{tokens}\\
+&=536{,}576\ \mathrm{KB}\\
+&\approx\boxed{537\ \mathrm{MB}}
+\end{aligned}
+\]
+
+**Estimated concurrent-user capacity:**
+
+\[
+\begin{aligned}
+N_{\text{users}}
+&=\frac{M_{\text{available}}}{M_{\text{per user}}}\\
+&=\frac{57.5\ \mathrm{GB}}{0.537\ \mathrm{GB}}\\
+&\approx\boxed{107\ \mathrm{users}}
+\end{aligned}
+\]
 
 - 14.5 GB is the fp16 weights (about 7.2B numbers x 2 bytes). 8 GB is overhead.
 - **Why 131 KB per token:** Mistral uses **GQA** with 8 KV heads: 2 x 32 layers x 8 x 128 x 2 bytes = 131,072 bytes. With 32 KV heads (plain MHA) it would be about 0.5 MB per token, 4x bigger.
