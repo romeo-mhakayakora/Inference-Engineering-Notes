@@ -2,6 +2,22 @@
 
 A living set of notes on how LLM inference and serving work, including the questions asked along the way and the corrections that came out of them. New articles and topics get added here, not in a new doc.
 
+## Document coverage
+
+This document covers:
+
+- The main inference bottlenecks and the KV cache
+- Tokenization and embedding lookup
+- Prefill and decode phases
+- Attention, Q/K/V vectors, and KV caching
+- Capacity calculations for concurrent users
+- The quality, latency, and throughput trade-off
+- Static and continuous batching
+- Weight quantization
+- GQA and MLA attention architectures
+- FlashAttention and memory traffic
+- The distinction between model, serving, and scheduling optimizations
+
 ## 1. The problem
 
 Running a 7B model for yourself feels fast. Behind an API with real traffic, three problems show up:
