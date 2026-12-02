@@ -2,21 +2,20 @@
 
 A living set of notes on how LLM inference and serving work, including the questions asked along the way and the corrections that came out of them. New articles and topics get added here, not in a new doc.
 
-## Document coverage
+## What this document covers
 
-This document covers:
-
-- The main inference bottlenecks and the KV cache
-- Tokenization and embedding lookup
-- Prefill and decode phases
-- Attention, Q/K/V vectors, and KV caching
-- Capacity calculations for concurrent users
-- The quality, latency, and throughput trade-off
-- Static and continuous batching
-- Weight quantization
-- GQA and MLA attention architectures
-- FlashAttention and memory traffic
-- The distinction between model, serving, and scheduling optimizations
+- **1. The problem:** memory growth, slow TTFT, latency under load, and why they all trace back to the KV cache
+- **2. Tokens and embeddings:** the tokenizer, token IDs, embeddings
+- **3. Prefill and decode:** the two phases of inference
+- **4. Attention:** Q, K, V, the KV cache idea, scaling by the square root of d, the two softmaxes, the weighted sum
+- **5. One decode step:** what happens, in order, for each new token
+- **6. The capacity equation:** how many users fit on a GPU
+- **7. The trade-off triangle:** quality, latency, throughput
+- **8. Batching:** static versus continuous batching
+- **9. Model-level optimizations:** weight quantization, GQA, MLA, FlashAttention
+- **10. Sorting the techniques:** which ones change the model and which don't
+- **11. Serving-level optimizations:** the KV cache itself, continuous batching, PagedAttention, prefix caching, RadixAttention, KV cache quantization, speculative decoding (in progress)
+- **12. Sources read so far**
 
 ## 1. The problem
 
@@ -84,22 +83,9 @@ To understand context, each token looks back at all earlier tokens. This is **at
 
 **Q is for asking. K and V are for being asked.**
 
-### Attention formula
+$$\text{Attention}(Q, K, V) = \text{softmax}\left(\frac{QK^\top}{\sqrt{d}}\right) V$$
 
-\[
-\mathrm{Attention}(Q, K, V)
-=
-\underbrace{
-\operatorname{softmax}\left(
-\frac{QK^{\top}}{\sqrt d}
-\right)
-}_{\text{attention weights}}
-\underbrace{V}_{\text{values}}
-\]
-
-- **Attention weights:** determined by the similarity between \(Q\) and \(K\).
-- **Values:** weighted and combined to produce the attention output.
-- **Scaling:** dividing by \(\sqrt d\) prevents the scores from becoming excessively large.
+The softmax part gives the **weights**, and $V$ holds the **values**.
 
 - Q and K decide **who to listen to** (they produce the weights).
 - V is **what they say** (the actual content).
@@ -109,13 +95,17 @@ To understand context, each token looks back at all earlier tokens. This is **at
 
 When generating token 101, the model needs K and V of tokens 1 to 100. They never change, so instead of recomputing them every step, **save them**. That saved pile is the KV cache. It makes generation fast but is large, grows with every token, and is needed for every user at once.
 
+**Why it is worth it (the complexity point):** without the cache, every decode step recomputes K and V for all earlier tokens. Step 1 costs 1, step 2 costs 2, and so on, so generating $n$ tokens costs about $\frac{n^2}{2}$ computations, written $O(n^2)$. With the cache, each step computes K and V only for the new token, so the total is about $n$, written $O(n)$. Double the length: about 4x the work without the cache, 2x with it.
+
+**Correction from my question:** it is quadratic becoming linear, not "non-linear to constrained linear". The cache **trades memory for compute**: the compute stopped being the problem and memory became the problem, which shows up in the capacity equation. One catch: attention still reads all cached K and V at every step, so that part keeps growing with length. The cache removes repeated **recomputing**, not **reading**.
+
 ### Why scale by the square root of d (not d)
 
-`d` is the length of the Q/K vectors (e.g. 128). **Correction:** it is divided by the **square root** of d, not by d.
+$d$ is the length of the Q/K vectors (e.g. 128). **Correction:** it is divided by the **square root** of $d$, not by $d$.
 
-- The score is a dot product: a sum of d terms. More terms means bigger totals (e.g. 20 or 30 instead of 1 or 2).
+- The score is a dot product, a sum of $d$ terms: $q_1 k_1 + q_2 k_2 + \cdots + q_d k_d$. More terms means bigger totals (e.g. 20 or 30 instead of 1 or 2).
 - Softmax uses exponentials, which blow up differences. Scores like 2, 1, 0 give a smooth spread (about 66%, 24%, 10%). Scores like 20, 10, 0 give basically 100% on one token.
-- The sum of d random terms grows like the square root of d, so dividing by it brings scores back to a sensible range. Dividing by d would shrink them too much.
+- The sum of $d$ random terms grows like $\sqrt{d}$, so dividing by $\sqrt{d}$ brings scores back to a sensible range. Dividing by $d$ would shrink them too much.
 
 **Question: is this only for training?** No. The same formula runs at **inference** too:
 
@@ -130,9 +120,9 @@ When generating token 101, the model needs K and V of tokens 1 to 100. They neve
 |  | Attention softmax | Output (LM head) softmax |
 | --- | --- | --- |
 | Where | Inside every layer, every attention head | Once, at the very end |
-| How many | Many (layers x heads) | One per generated token |
+| How many | Many (layers × heads) | One per generated token |
 | Decides | Which earlier tokens to look at | Which token comes next |
-| Controlled by | Scaled by sqrt(d) | Temperature |
+| Controlled by | Scaled by $\sqrt{d}$ | Temperature |
 | Runs at inference | Yes | Yes |
 
 - A spiky **attention** softmax is not "uncreative", it is **broken**: poor context, repetition, wrong answers, NaNs.
@@ -145,46 +135,11 @@ When generating token 101, the model needs K and V of tokens 1 to 100. They neve
 
 **Question: does the weighted sum give a single vector?** Yes. Weights are single numbers (one per earlier token). Values are vectors. Multiplying vectors by weights and adding them gives **one vector** of the same length as each V.
 
-The attention weights are:
+Weights: cat 0.7, sat 0.2, on 0.1.
 
-\[
-w_{\text{cat}}=0.7,\qquad
-w_{\text{sat}}=0.2,\qquad
-w_{\text{on}}=0.1
-\]
+$$V_{\text{cat}} = [1.0,\ 0.0,\ 2.0], \quad V_{\text{sat}} = [0.0,\ 3.0,\ 1.0], \quad V_{\text{on}} = [2.0,\ 1.0,\ 0.0]$$
 
-The corresponding value vectors are:
-
-\[
-V_{\text{cat}}=
-\begin{bmatrix}1.0\\0.0\\2.0\end{bmatrix},\qquad
-V_{\text{sat}}=
-\begin{bmatrix}0.0\\3.0\\1.0\end{bmatrix},\qquad
-V_{\text{on}}=
-\begin{bmatrix}2.0\\1.0\\0.0\end{bmatrix}
-\]
-
-The weighted sum is:
-
-\[
-\begin{aligned}
-\mathrm{output}
-&=w_{\text{cat}}V_{\text{cat}}
-+w_{\text{sat}}V_{\text{sat}}
-+w_{\text{on}}V_{\text{on}}\\
-&=0.7\begin{bmatrix}1.0\\0.0\\2.0\end{bmatrix}
-+0.2\begin{bmatrix}0.0\\3.0\\1.0\end{bmatrix}
-+0.1\begin{bmatrix}2.0\\1.0\\0.0\end{bmatrix}\\
-&=
-\begin{bmatrix}0.7\\0.0\\1.4\end{bmatrix}
-+
-\begin{bmatrix}0.0\\0.6\\0.2\end{bmatrix}
-+
-\begin{bmatrix}0.2\\0.1\\0.0\end{bmatrix}\\
-&=
-\boxed{\begin{bmatrix}0.9\\0.7\\1.6\end{bmatrix}}
-\end{aligned}
-\]
+$$\text{output} = 0.7\,V_{\text{cat}} + 0.2\,V_{\text{sat}} + 0.1\,V_{\text{on}} = [0.9,\ 0.7,\ 1.6]$$
 
 - This vector is the **new, context-aware representation** of the current token.
 - It happens once per token being processed: one vector per step in decode, one per prompt token in prefill.
@@ -197,12 +152,12 @@ The weighted sum is:
 1. Take the newest token. Use its **vector**, not its ID. (The ID becomes an embedding; in deeper layers it is the previous layer's output vector.)
 2. Multiply that vector by the model's fixed weight matrices to get Q, K, V:
 
-```
-Q = vector x W_Q     K = vector x W_K     V = vector x W_V
-```
+$$Q = x W_Q, \qquad K = x W_K, \qquad V = x W_V$$
+
+Here $x$ is the token's vector.
 
 3. **Append K and V to the cache** (before attention, so the token can attend to itself). Q is used once and thrown away.
-4. Compare Q against **all K's** in the cache, divide by sqrt(d), apply softmax to get attention weights.
+4. Compare Q against **all K's** in the cache, divide by $\sqrt{d}$, apply softmax to get attention weights.
 5. Take the weighted sum of **all V's** to get the output vector.
 6. Pass through the remaining layers, then the LM head, whose softmax picks the next token.
 7. That token becomes the newest token and the loop repeats.
@@ -211,66 +166,36 @@ Q = vector x W_Q     K = vector x W_K     V = vector x W_V
 
 | Name | What it is |
 | --- | --- |
-| Model weights (W\_Q, W\_K, W\_V, ...) | Fixed matrices learned in training, never change at inference |
+| Model weights ($W_Q$, $W_K$, $W_V$, ...) | Fixed matrices learned in training, never change at inference |
 | Q, K, V | Vectors made fresh from each token. Not weights |
 | Attention weights | The softmax percentages (0.7, 0.2, 0.1) |
 
-Only one token is computed fresh each step. Older K and V come from the cache. This happens in **every layer and every head**, each with its own cache, so the cache is really tokens x layers x heads.
+Only one token is computed fresh each step. Older K and V come from the cache. This happens in **every layer and every head**, each with its own cache, so the cache is really tokens × layers × heads.
 
 **Why only the newest token needs a Q:** older tokens already had their turn, and each token only looks backward. So Q is not cached, but K and V are, because every future token needs them. That is why it is a **KV** cache, not a QKV cache.
 
 ## 6. The capacity equation
 
-```
-available KV memory  = GPU memory - weights - overhead
-max concurrent users = available KV memory / (KV per token x context length)
-```
+$$\text{available KV memory} = \text{GPU memory} - \text{weights} - \text{overhead}$$
+
+$$\text{max concurrent users} = \frac{\text{available KV memory}}{\text{KV per token} \times \text{context length}}$$
 
 **KV cache per token:**
 
-```
-bytes per token = 2 x layers x KV heads x head size x bytes per number
-```
+$$\text{bytes per token} = 2 \times L \times H_{kv} \times d_h \times b$$
 
-(2 for K and V; fp16 is 2 bytes per number.)
+where $2$ is for K and V, $L$ is the number of layers, $H_{kv}$ is the number of KV heads, $d_h$ is the head size, and $b$ is bytes per number (2 for fp16).
 
 **Mistral 7B on one A100-80GB, 4K context (from the article):**
 
-**Available KV-cache memory:**
+$$\text{available} = 80 - 14.5 - 8 = 57.5\ \text{GB}$$
 
-\[
-\begin{aligned}
-M_{\text{available}}
-&=M_{\text{GPU}}-M_{\text{weights}}-M_{\text{overhead}}\\
-&=80.0\ \mathrm{GB}-14.5\ \mathrm{GB}-8.0\ \mathrm{GB}\\
-&=\boxed{57.5\ \mathrm{GB}}
-\end{aligned}
-\]
+$$\text{per user} = 131\ \text{KB} \times 4096 \approx 537\ \text{MB}$$
 
-**KV cache per user:**
+$$\text{max users} = \frac{57.5\ \text{GB}}{537\ \text{MB}} \approx 107$$
 
-\[
-\begin{aligned}
-M_{\text{per user}}
-&=131\ \mathrm{KB/token}\times4096\ \mathrm{tokens}\\
-&=536{,}576\ \mathrm{KB}\\
-&\approx\boxed{537\ \mathrm{MB}}
-\end{aligned}
-\]
-
-**Estimated concurrent-user capacity:**
-
-\[
-\begin{aligned}
-N_{\text{users}}
-&=\frac{M_{\text{available}}}{M_{\text{per user}}}\\
-&=\frac{57.5\ \mathrm{GB}}{0.537\ \mathrm{GB}}\\
-&\approx\boxed{107\ \mathrm{users}}
-\end{aligned}
-\]
-
-- 14.5 GB is the fp16 weights (about 7.2B numbers x 2 bytes). 8 GB is overhead.
-- **Why 131 KB per token:** Mistral uses **GQA** with 8 KV heads: 2 x 32 layers x 8 x 128 x 2 bytes = 131,072 bytes. With 32 KV heads (plain MHA) it would be about 0.5 MB per token, 4x bigger.
+- 14.5 GB is the fp16 weights (about $7.2\text{B} \times 2$ bytes). 8 GB is overhead.
+- **Why 131 KB per token:** Mistral uses **GQA** with 8 KV heads: $2 \times 32 \times 8 \times 128 \times 2 = 131{,}072$ bytes. With 32 KV heads (plain MHA) it would be about 0.5 MB per token, 4x bigger.
 - At **16K context** each user's cache is 4x bigger (about 2.1 GB), so only about **26 users** fit. **Context length directly divides capacity.**
 
 This is problem 1 (memory grows with tokens) turning into problem 3 (fewer users fit, others queue).
@@ -385,7 +310,7 @@ MLA: token vector -> latent (small, shared for K and V) -> cache only this
 | Speed | Slower | Much faster (roughly 10x or more) |
 | Holds | Weights, KV cache, full Q, K, V | Only what is being worked on right now |
 
-- **Normal attention:** compute the whole score matrix (Q.K^T), write it to HBM, read it back for softmax, write again, read again for the multiply by V. For 16K tokens that matrix is huge. Attention is limited by **memory traffic**, not math.
+- **Normal attention:** compute the whole score matrix ($QK^\top$), write it to HBM, read it back for softmax, write again, read again for the multiply by V. For 16K tokens that matrix is huge. Attention is limited by **memory traffic**, not math.
 - **FlashAttention:** split Q, K, V into **tiles** that fit in SRAM. For each tile, compute scores, softmax and weighted sum inside SRAM, and write only the final output to HBM. The big score matrix is **never written to HBM**.
 - Benefits: faster (mainly prefill) and far less temporary memory for long prompts.
 - It does **not** shrink the KV cache. Same math, fewer slow memory trips.
@@ -410,9 +335,166 @@ MLA: token vector -> latent (small, shared for K and V) -> cache only this
 
 Groups 1 and 2 may cost a little quality. Group 3 is free. All of them push the triangle outward.
 
-## 11. Serving-level optimizations (to be added)
+## 11. Serving-level optimizations
 
-Not read yet. Continuous batching (section 8) belongs here and will be expanded when this part is covered.
+These techniques change how requests are scheduled, how cache memory is managed and how tokens are generated. They don't change the model itself. (KV cache quantization adds a little rounding error; the rest keep the output the same.)
+
+### The KV cache itself
+
+The article calls the cache the **first and biggest optimization**. Everything else in this section either shrinks it, manages its memory, reuses it or works around its cost. (The basics of what it stores are in section 4.)
+
+- **What it stores:** the K and V of every token already processed, for every layer and head.
+- **Without it:** each decode step recomputes K and V for every earlier token. That is $O(n)$ work per step and $O(n^2)$ over a whole generation.
+- **With it:** each step computes K and V only for the new token, so the total projection work becomes $O(n)$.
+
+For a 1,000-token answer:
+
+$$\text{Without the cache: } 1 + 2 + \cdots + 1000 = \frac{1000 \times 1001}{2} \approx 500{,}000 \text{ K/V computations}$$
+
+$$\text{With the cache: } 1 \times 1000 = 1000 \text{ K/V computations}$$
+
+**The trade:** the cache swaps **memory for compute**. Compute stopped being the problem, and memory became the constraint. That is the capacity equation: each token has a fixed cache cost, each user holds many tokens, and the GPU only has so much memory left after the weights.
+
+**Corrections to remember:**
+
+- It is quadratic becoming linear, not "non-linear to constrained linear". Memory is the **cost** of the trade, not a constraint on the linearity.
+- The article's claim is about the K/V **projection** work. Attention still reads all cached K and V at every step, so the cache removes repeated **recomputing**, not **reading**.
+
+| Problem the cache creates | Technique that addresses it |
+| --- | --- |
+| Each entry is too big | GQA, MLA, KV cache quantization (sections 9 and below) |
+| Memory is wasted around it | PagedAttention |
+| Throwing it away repeats work | Prefix caching, RadixAttention |
+
+### Continuous batching
+
+Covered in section 8. The batch changes at every step: when a request finishes, a waiting one takes its slot immediately, so slots never sit empty.
+
+### PagedAttention
+
+Inspired by virtual memory in operating systems.
+
+**The problem:** early systems reserved one contiguous chunk of memory per request, sized for the **maximum** possible output, because the answer length is unknown in advance. If the limit is 4,096 tokens and the answer is 300, the rest sits empty and nobody else can use it. Two kinds of waste:
+
+- **Reserved but unused:** the empty part of each chunk.
+- **Fragmentation:** gaps between chunks that are too split up to fit a new request.
+
+The vLLM paper measured existing systems using as little as about 20% of their KV memory for real tokens, so about 80% was wasted. In the capacity equation, far fewer users fit than should.
+
+**The idea (OS analogy):** a program thinks it has one continuous block of memory, but the OS splits it into small pages placed anywhere in RAM, with a page table remembering where. PagedAttention does the same for the KV cache:
+
+1. Split the cache into small fixed-size **blocks** (e.g. 16 tokens).
+2. **Allocate blocks on demand**, only when the current one fills up.
+3. Keep a **block table per request** listing which physical blocks hold its tokens, in order. The blocks can be anywhere.
+
+Example: a 40-token request needs 3 blocks (16, 16, 8). The only waste is the unfilled part of the last block, at most one block per request. When it finishes, its blocks return to the free pool.
+
+**Why "Attention" is in the name:** attention normally expects K and V in one continuous array. With scattered blocks, the attention kernel has to look up the block table to find each piece.
+
+**Results:** waste drops from about 80% to a few percent, more requests fit on the same GPU, and the vLLM authors report 2 to 4 times higher throughput.
+
+| Technique | What it attacks |
+| --- | --- |
+| GQA and MLA | The **size of each token's** cache entry |
+| PagedAttention | The **wasted space** around the cache |
+
+They stack. PagedAttention does not change the model, and the output is identical.
+
+### Prefix caching
+
+In a multi-turn chat, every new turn resends the whole prior conversation, and many requests share the same system prompt. Prefix caching **keeps the KV cache for prompts it has already seen**, so a new request only needs prefill for the part that is new. This cuts compute and TTFT.
+
+**Question: can KV caching cover a prompt plus its response, and also whole conversations?**
+
+- **Within one request: always.** Prefill builds the cache for the prompt, decode extends it with each generated token.
+- **Across a conversation: only if the server deliberately keeps it.** By default a chat is stateless: the app resends the full history each turn, and the cache of a finished request is thrown away to free memory.
+
+```
+Turn 1: prompt 1,000 + answer 200 -> cache holds 1,200 tokens
+Turn 2: history 1,200 + new message 50 = 1,250 tokens
+Without reuse: prefill all 1,250
+With reuse:    reuse 1,200 cached, prefill only the new 50
+```
+
+**The catch: it must be an exact prefix.** A token's K and V depend on all tokens before it. If anything earlier changes, every K and V after that point is wrong. So only the **identical beginning** of the new prompt can be reused, up to the first difference. It helps for multi-turn chats, a long shared system prompt, and the same document asked about many times.
+
+**Question: is keeping caches in memory worth it, if prefill isn't the main bottleneck?** It depends on the workload.
+
+- For chat with short prompts and long answers, most time is **decode**, which prefix caching does not touch. Rough estimate for a 7B model on an A100 (my numbers, not the article's): prefill of 1,250 tokens about 0.1 s, decode of 200 tokens about 2 to 4 s.
+- For **long prompts and short answers** (document Q&A, RAG, code assistants, agent loops), prefill dominates, and prefill grows faster than linearly with prompt length. A 16K prompt can take around 1.5 to 2 s or more. Prefill also delays other users' decode steps while it runs, so skipping it helps everyone's streaming.
+
+| Metric | What dominates | Does prefix caching help? |
+| --- | --- | --- |
+| TTFT | Prefill | Yes, a lot |
+| Streaming speed | Decode | No |
+| Total throughput | Mix of both | Yes if prefill is a big share |
+
+**The cost is memory:** a kept cache holds GPU memory while it waits, which comes out of the capacity equation. It is the same trade as the KV cache itself, memory for compute. Worth it when $P(\text{reuse}) \times t_{\text{saved}}$ beats the cost of the memory held, where $P(\text{reuse})$ is the chance the prefix is reused and $t_{\text{saved}}$ is the prefill time saved. Servers evict the least recently used caches when space runs out. Some systems move idle caches to CPU memory or disk (not verified, treat as a pointer). PagedAttention makes sharing cheaper, since requests with the same prefix can point to the **same blocks**.
+
+### RadixAttention
+
+SGLang generalizes prefix caching. It keeps cached KV for all requests in a **radix tree** keyed by token sequences. Shared beginnings are stored once, and the tree splits only where prompts differ.
+
+```
+root
+ └─ [system prompt]              <- stored once, shared by all
+      ├─ [question A]
+      ├─ [question B]
+      └─ [few-shot examples]
+           └─ [question C]
+```
+
+1. A new prompt walks down the tree to find the **longest matching token prefix** already in memory.
+2. It reuses that cached KV and computes only the rest, which is added as a new branch.
+3. When memory is tight, the **least recently used** branches are evicted.
+
+It pays off when requests share structure: common system prompts, few-shot examples, multi-turn chat, agent loops. The SGLang authors report up to about 5x higher throughput on these prefix-heavy workloads (their number, not a general promise). vLLM and SGLang are serving engines, the software that runs the model and does the batching and caching.
+
+### KV cache quantization
+
+Store the cache in FP8 instead of FP16. Same idea as weight quantization, aimed at a different target:
+
+| Technique | What it shrinks |
+| --- | --- |
+| Weight quantization | The model's weights (the fixed part) |
+| KV cache quantization | The cache (grows with every token and user) |
+
+FP8 is 1 byte per number instead of 2, so each token's cache entry halves.
+
+| Cache format | Per token | Per user at 4K | Users that fit |
+| --- | --- | --- | --- |
+| FP16 | 131 KB | about 537 MB | about 107 |
+| FP8 | 65.5 KB | about 268 MB | about 214 |
+
+(The 214 is my estimate from the article's 57.5 GB of free memory.) Decode also reads less cache per step. The cost is rounding error, which the article says is typically negligible; that depends on the model. It stacks with weight quantization.
+
+### Speculative decoding
+
+Decode is slow because it is sequential: one token per forward pass of the big model, and each pass must read all the weights from memory.
+
+**Key insight: checking is cheaper than generating.** Generating 5 tokens needs 5 sequential passes. Checking 5 given tokens takes **one parallel pass**, like prefill. One pass over 5 tokens costs only slightly more than one over 1 token, since weight reading dominates.
+
+| Model | Size | Job |
+| --- | --- | --- |
+| Draft | Small and fast (e.g. 1B) | Quickly **guess** the next several tokens |
+| Target | Large, the one you want answers from (e.g. 70B) | **Check** the guesses in one parallel pass |
+
+**One round, example.** Prompt: "The cat sat on the". The draft guesses `mat` `and` `purred` `loudly`. The target runs one pass over prompt plus guesses and works out what it would say at every position:
+
+| Input token | Target would say next | Draft guessed | Match? |
+| --- | --- | --- | --- |
+| the (last prompt token) | mat | mat | yes |
+| mat | and | and | yes |
+| and | fell | purred | no |
+| purred | (something) | loudly | ignored |
+
+Keep the longest correct prefix (`mat`, `and`), use the target's own token (`fell`) at the first mismatch, and throw away everything after it. That is 3 tokens from one big-model pass. If all guesses match, the target adds a free bonus token. The worst case is still 1 token per pass, plus the draft's wasted work.
+
+**Question: how does the big model compare the guesses without generating them the normal way?** It does generate, using its normal forward pass, but at **every position at once**. Attention is causal (each position only looks backward), so a pass already outputs "what comes next" at every position. In prefill we throw away all but the last. In normal decode the next input does not exist yet, so we must wait. The draft **supplies the missing inputs**, so the target can run one parallel pass. Outputs after the first mismatch are useless, since they were computed from a wrong history. The K and V for rejected tokens are discarded from the cache.
+
+**When it pays off:** when the draft is usually right (predictable text like boilerplate, code, repeated phrases). When it is often wrong, there is little gain and the draft overhead can cost time.
+
+**Still to cover:** the acceptance rule, which is why the article says the output distribution is **identical** to the target model alone.
 
 ## 12. Sources read so far
 
